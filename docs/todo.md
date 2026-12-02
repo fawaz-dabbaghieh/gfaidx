@@ -170,3 +170,92 @@ Implemented with the clearer `--list_coordinates` alias while retaining
 `get_region` accepts `--debug_trace` but never reads it, so the flag has no
 effect. Tracing currently works only through the `GFAIDX_DEBUG_SUBGRAPH=1`
 environment variable. `get_subgraph` already passes its flag through.
+
+## Features
+
+### Query Indexes Stored Remotely (S3, HTTP)
+
+**Status:** deferred, not started
+
+Users who want a few queries on a large published graph should not have to
+download the whole index first (tens of GB for an HPRC graph). gfaidx could
+instead read only the bytes a query needs from an index on S3 or any HTTP
+server, the way htslib reads a remote BAM with its `.bai`. Queries would be
+much slower than on a local disk, but would need almost no local space.
+
+What already fits: the `.gz` is a series of independent gzip members and the
+`.idx` gives each member's offset and length, so fetching a community is one
+HTTP range request (S3 `GetObject` with a `Range` header). Members are small in
+the local test indexes: median 25 KB and largest 0.2 MB for Minigraph-Cactus
+chr22, median 2.3 MB and largest 10 MB for HPRC v1 minigraph. The shared
+member of links between communities was 15 KB for chr22, but see
+[Index Shared Cross-Community Links Per Community](#index-shared-cross-community-links-per-community):
+every query fetches the whole shared member, so it matters more remotely.
+
+Why it does not work today:
+
+- every reader opens a local file: `.ndx`, `.lnx` and `.pcx` with `mmap`,
+  `.pdx` with `pread`, and `.gz`, `.idx` and `.cdx` with `ifstream`
+- lookups are chains of dependent reads: a name lookup in `.ndx` and a
+  coordinate lookup in `.cdx` are binary searches (about 20–30 reads one after
+  another), and a region query then reads postings, then the step runs they
+  point to, then node names. Each read takes microseconds locally but roughly
+  10–100 ms against S3, and reads in a chain cannot overlap
+- some queries make very many small reads: `--mode all` in repeats can produce
+  millions of short path runs
+- `IndexedGraph` serializes reader access with one mutex
+  (`src/api/indexed_graph.cpp`, `reader_mutex`), because some readers keep
+  `ifstream` seek state, so independent reads cannot run in parallel
+
+Proposed approach:
+
+- route every reader through one interface, `read_at(offset, length)` plus
+  `read_many(ranges)`. The local implementation keeps `mmap`/`pread`, so local
+  queries do not slow down
+- add a remote implementation using HTTP range requests over libcurl, with
+  presigned URLs or AWS SigV4 signing for private S3 buckets. htslib's `hFILE`
+  layer already handles `https://`, `s3://` and `gs://` with credentials and
+  could be used instead, at the cost of a new dependency
+- keep a small local "plan" file holding everything needed to decide which
+  bytes to fetch, so most remote reads are independent and can be issued in
+  parallel:
+  - the `.idx` and the `.ndx` community start array
+  - sparse lookup tables over `.ndx` and `.cdx` (one key per 4 KB of file),
+    so a name or coordinate lookup is a local search plus one range read
+  - the `.pdx` header, path table and block offsets, and the `.pcx`
+
+  Rough estimate for HPRC PGGB chr1: 0.4 MB of `.ndx` lookup table, about
+  9 MB of `.pcx`, and about 80 MB of step superblock table (which could
+  instead be fetched per path when needed), against about 10 GB of `.pdx`
+- cache fetched blocks in memory, optionally on disk, so binary searches and
+  repeated queries in one region become local
+- turn `PathIndexReader::prefetch_runs`, which already collects every step
+  range a query will read before reading any, into merged, parallel range
+  requests instead of `posix_fadvise` hints
+- make every reader use thread-safe positioned reads, so the mutex can go
+
+Expected cost (estimate, not measured): about 4–5 rounds of parallel requests
+per region query (coordinates, postings, steps and node names, community
+members, lengths for `--with_coords`), so seconds per query, transferring
+roughly the members and blocks the query touches.
+
+First steps:
+
+- try it without code changes: mount a bucket holding an index with a FUSE
+  tool (`rclone mount` with its file cache, `s3fs`, or `mountpoint-s3`) and run
+  queries against the mount. Check that the tool supports random reads and
+  `mmap`. This measures how slow the current access pattern is and which file
+  dominates
+- add an option that logs every read of a query (file, offset, length, and
+  which earlier read it depends on), to count round trips per query type and
+  size the plan file
+
+Open questions:
+
+- how users name a remote index, for example `https://…/graph.gfa.gz` with
+  sidecars found by appending `.ndx`, `.pdx` and so on, and how credentials
+  are passed
+- whether the plan file is a new sidecar published next to the index, or built
+  on first use and cached locally
+- where the block cache lives and how it is invalidated; the `.ndx`
+  fingerprint already identifies an index build
